@@ -424,6 +424,14 @@ public class BlockAutoCrafter extends Block {
                         spawnAsEntity(world, pos, pendingStack);
                     }
                 }
+
+                // Drop inputs that the network still rejected
+                for (IAEItemStack pending : entry.getPendingInputs()) {
+                    if (pending != null && pending.getStackSize() > 0) {
+                        ItemStack pendingStack = pending.createItemStack();
+                        spawnAsEntity(world, pos, pendingStack);
+                    }
+                }
             }
 
             // Drop upgrade items

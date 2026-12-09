@@ -10,6 +10,7 @@ import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.nbt.NBTTagList;
 import net.minecraft.util.text.ITextComponent;
 import net.minecraft.util.text.TextComponentTranslation;
+import net.minecraftforge.common.util.Constants;
 
 import appeng.api.storage.data.IAEItemStack;
 import appeng.util.item.AEItemStack;
@@ -138,6 +139,11 @@ public class CrafterEntry {
     private final List<IAEItemStack> pendingOutputs;
 
     /**
+     * Extracted inputs retained for later crafting.
+     */
+    private final List<IAEItemStack> pendingInputs;
+
+    /**
      * Target quantity on network at which crafting stops (Integer.MAX_VALUE = unlimited).
      */
     private long targetQuantity;
@@ -229,6 +235,7 @@ public class CrafterEntry {
         this.fuzzyDurabilityEnabled = true;
         this.state = CrafterState.NO_PATTERN;
         this.pendingOutputs = new ArrayList<>();
+        this.pendingInputs = new ArrayList<>();
         this.targetQuantity = Long.MAX_VALUE;
         this.errorDetails = new ArrayList<>();
         this.hints = new ArrayList<>();
@@ -448,6 +455,20 @@ public class CrafterEntry {
         return !pendingOutputs.isEmpty();
     }
 
+    public List<IAEItemStack> getPendingInputs() {
+        return pendingInputs;
+    }
+
+    public void addPendingInput(IAEItemStack input) {
+        if (input == null || input.getStackSize() <= 0L) return;
+
+        pendingInputs.add(input.copy());
+    }
+
+    public boolean hasPendingInputs() {
+        return !pendingInputs.isEmpty();
+    }
+
     // --- Target Quantity ---
 
     public long getTargetQuantity() {
@@ -664,6 +685,20 @@ public class CrafterEntry {
             tag.setTag("pendingOutputs", pendingList);
         }
 
+        // Save retained inputs as a list (extracted inputs available for crafting)
+        if (!pendingInputs.isEmpty()) {
+            NBTTagList pendingList = new NBTTagList();
+            for (IAEItemStack pending : pendingInputs) {
+                NBTTagCompound pendingTag = new NBTTagCompound();
+                IAEItemStack template = pending.copy();
+                template.setStackSize(1L);
+                pendingTag.setTag("item", template.createItemStack().writeToNBT(new NBTTagCompound()));
+                pendingTag.setLong("count", pending.getStackSize());
+                pendingList.appendTag(pendingTag);
+            }
+            tag.setTag("pendingInputs", pendingList);
+        }
+
         return tag;
     }
 
@@ -713,7 +748,7 @@ public class CrafterEntry {
         // Load pending outputs
         pendingOutputs.clear();
         if (tag.hasKey("pendingOutputs")) {
-            NBTTagList pendingList = tag.getTagList("pendingOutputs", 10);
+            NBTTagList pendingList = tag.getTagList("pendingOutputs", Constants.NBT.TAG_COMPOUND);
             for (int i = 0; i < pendingList.tagCount(); i++) {
                 NBTTagCompound pendingTag = pendingList.getCompoundTagAt(i);
                 ItemStack stack = new ItemStack(pendingTag.getCompoundTag("item"));
@@ -723,6 +758,24 @@ public class CrafterEntry {
                         aeStack.setStackSize(pendingTag.getLong("count"));
                         pendingOutputs.add(aeStack);
                     }
+                }
+            }
+        }
+
+        // Load extracted inputs available for crafting
+        pendingInputs.clear();
+        if (tag.hasKey("pendingInputs")) {
+            NBTTagList pendingList = tag.getTagList("pendingInputs", Constants.NBT.TAG_COMPOUND);
+            for (int i = 0; i < pendingList.tagCount(); i++) {
+                NBTTagCompound pendingTag = pendingList.getCompoundTagAt(i);
+                ItemStack stack = new ItemStack(pendingTag.getCompoundTag("item"));
+                long count = pendingTag.getLong("count");
+                if (stack.isEmpty() || count <= 0L) continue;
+
+                IAEItemStack aeStack = AEItemStack.fromItemStack(stack);
+                if (aeStack != null) {
+                    aeStack.setStackSize(count);
+                    pendingInputs.add(aeStack);
                 }
             }
         }
