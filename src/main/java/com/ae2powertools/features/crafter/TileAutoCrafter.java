@@ -178,7 +178,7 @@ public class TileAutoCrafter extends AEBaseTile implements ITickable, IActionHos
 
         tickCounter++;
 
-        // Check if it's time to run crafts (and insert pending outputs back into the network)
+        // Check if it's time to run crafts and return pending items to the network
         long craftIntervalTicks = getCraftIntervalTicks();
         if (tickCounter < craftIntervalTicks) return;
 
@@ -189,13 +189,14 @@ public class TileAutoCrafter extends AEBaseTile implements ITickable, IActionHos
 
         processPendingOutputs();
         processAllEntries();
+        returnUnusedInputs();
 
         if (startedAt > 0L) operationTimingStats.recordSample(System.nanoTime() - startedAt);
     }
 
     private boolean hasTimingWorkload() {
         for (CrafterEntry entry : entries) {
-            if (entry.hasPattern() || entry.hasPendingOutputs()) return true;
+            if (entry.hasPattern() || entry.hasPendingOutputs() || entry.hasPendingInputs()) return true;
         }
 
         return false;
@@ -293,11 +294,43 @@ public class TileAutoCrafter extends AEBaseTile implements ITickable, IActionHos
     }
 
     /**
+     * Returns unused inputs that the network rejected during rollback.
+     */
+    private void returnUnusedInputs() {
+        IMEMonitor<IAEItemStack> itemStorage = null;
+        boolean changed = false;
+
+        for (CrafterEntry entry : entries) {
+            if (!entry.hasPendingInputs()) continue;
+            if (itemStorage == null) itemStorage = getItemStorageMonitor();
+            if (itemStorage == null) return;
+
+            Iterator<IAEItemStack> it = entry.getPendingInputs().iterator();
+            while (it.hasNext()) {
+                IAEItemStack pending = it.next();
+                long count = pending.getStackSize();
+                IAEItemStack remaining = tryInsertIntoNetwork(itemStorage, pending.copy(), Actionable.MODULATE);
+                long remainingCount = remaining != null ? Math.max(0L, remaining.getStackSize()) : 0L;
+
+                if (remainingCount == 0L) {
+                    it.remove();
+                    changed = true;
+                } else if (count != remainingCount) {
+                    pending.setStackSize(remainingCount);
+                    changed = true;
+                }
+            }
+        }
+
+        if (changed) markDirty();
+    }
+
+    /**
      * Process all entries and run crafts where possible.
      * <p>
      * This method processes entries atomically with a shared resource pool:
      * 1. Collect: Gather all entries that want to craft
-     * 2. Simulate: Query the live amount for each shared input
+     * 2. Simulate: Query the live amount and reserve retained inputs for each shared input
      * 3. Allocate: Distribute resources fairly among competing entries
      * 4. Extract: Extract all inputs for all entries
      * 5. Craft: Run all crafts using cached recipe info
@@ -315,7 +348,10 @@ public class TileAutoCrafter extends AEBaseTile implements ITickable, IActionHos
 
         // Phase 0: Simulate the shared pool with all items needed by all candidates
         final long effectiveMaxBatchSize = getEffectiveMaxBatchSize();
-        Map<ItemStackKey, Long> sharedPool = initializeSharedPool(candidates, itemStorage, effectiveMaxBatchSize);
+        // Reuse inputs that the network rejected during rollback
+        CrafterInputPool retainedInputs = new CrafterInputPool(entries);
+        Map<ItemStackKey, Long> sharedPool = initializeSharedPool(
+            candidates, itemStorage, retainedInputs, effectiveMaxBatchSize);
 
         // Phase 1: Fair allocation of shared resources
         // allocateResourcesFairly marks entries with insufficient resources as MISSING_INPUT
@@ -324,17 +360,14 @@ public class TileAutoCrafter extends AEBaseTile implements ITickable, IActionHos
         // If no entries can craft after allocation, we're done
         if (simulations.isEmpty()) return;
 
-        // Phase 2: Extract all inputs from network
+        // Phase 2: Reserve retained inputs and extract the remainder from the network
         List<CraftSimulation> successfulExtractions = new ArrayList<>();
         for (CraftSimulation sim : simulations) {
-            DurabilityExtraction durabilityExtraction = extractInputs(itemStorage, sim.entry, sim.info, sim.crafts);
+            DurabilityExtraction durabilityExtraction = extractInputs(
+                itemStorage, retainedInputs, sim.entry, sim.info, sim.crafts);
             if (durabilityExtraction != null) {
                 sim.durabilityExtraction = durabilityExtraction;
                 successfulExtractions.add(sim);
-            } else {
-                // Should never happen, as it means MODULATE does not agree with SIMULATE.
-                // This means some provider out there is VERY broken and is not reporting its storage correctly.
-                sim.entry.setError(CrafterEntry.CrafterErrorState.INPUTS_CHANGED);
             }
         }
 
@@ -408,7 +441,8 @@ public class TileAutoCrafter extends AEBaseTile implements ITickable, IActionHos
         if (candidates.isEmpty()) return;
 
         // Simulate the shared pool (we only need to check presence of inputs for 1 craft)
-        Map<ItemStackKey, Long> sharedPool = initializeSharedPool(candidates, itemStorage, 1L);
+        CrafterInputPool retainedInputs = new CrafterInputPool(entries);
+        Map<ItemStackKey, Long> sharedPool = initializeSharedPool(candidates, itemStorage, retainedInputs, 1L);
 
         // Simulate fair allocation (same as processAllEntries, but don't extract/craft)
         // Check each candidate for input availability
@@ -562,16 +596,18 @@ public class TileAutoCrafter extends AEBaseTile implements ITickable, IActionHos
 
     /**
      * Pre-initialize the shared resource pool with all items needed by all candidates.
-     * Simulates the needed resources extraction for each input type so the pool
-     * reflects the current network state.
+     * Simulates the needed resources extraction for each input type and includes
+     * retained inputs so the pool reflects all available supplies.
      * 
      * @param candidates List of all candidates wanting to craft
      * @param itemStorage Item storage monitor used for live availability simulations
+     * @param retainedInputs Retained inputs available to every candidate
      * @param effectiveMaxBatchSize The largest craft batch the allocator can select
-     * @return Map of ItemStackKey to available quantity in network
+     * @return Map of ItemStackKey to available quantity
      */
     private Map<ItemStackKey, Long> initializeSharedPool(List<CraftCandidate> candidates,
                                                          @Nullable IMEMonitor<IAEItemStack> itemStorage,
+                                                         CrafterInputPool retainedInputs,
                                                          long effectiveMaxBatchSize) {
         Map<ItemStackKey, Long> pool = new HashMap<>();
         Map<ItemStackKey, ResourceRequest> requests = new LinkedHashMap<>();
@@ -596,30 +632,26 @@ public class TileAutoCrafter extends AEBaseTile implements ITickable, IActionHos
         // Align the demand with the live network state for each unique item
         for (Map.Entry<ItemStackKey, ResourceRequest> entry : requests.entrySet()) {
             long requested = totalDemand.getOrDefault(entry.getKey(), 0L);
-            if (requested <= 0L) {
-                pool.put(entry.getKey(), 0L);
-                continue;
-            }
-
             ResourceRequest request = entry.getValue();
-            long available;
-            if (request.ingredient.getType() == CrafterRecipeInfo.IngredientType.DURABILITY) {
-                available = getAvailableDurability(itemStorage, request.entry, request.ingredient);
-            } else {
-                IAEItemStack item = request.ingredient.getItem();
-                if (item == null) {
-                    pool.put(entry.getKey(), 0L);
-                    continue;
-                }
+            IAEItemStack item = request.ingredient.getItem();
+            if (item == null) continue;
 
+            long available = 0L;
+            if (requested > 0L && request.ingredient.getType() == CrafterRecipeInfo.IngredientType.DURABILITY) {
+                available = getAvailableDurability(itemStorage, request.entry, request.ingredient);
+            } else if (requested > 0L) {
                 IAEItemStack simulatedRequest = item.copy();
                 simulatedRequest.setStackSize(requested);
                 IAEItemStack result = tryExtractFromNetwork(itemStorage, simulatedRequest, Actionable.SIMULATE);
                 available = result != null ? Math.min(requested, result.getStackSize()) : 0L;
             }
 
-            pool.put(entry.getKey(), Math.max(0L, available));
+            retainedInputs.addResource(entry.getKey(), request.entry, request.ingredient,
+                requested, Math.max(0L, available));
         }
+
+        retainedInputs.reserveInputs();
+        for (ItemStackKey key : requests.keySet()) pool.put(key, retainedInputs.getAvailable(key));
 
         return pool;
     }
@@ -1032,7 +1064,7 @@ public class TileAutoCrafter extends AEBaseTile implements ITickable, IActionHos
     }
 
     /**
-     * Extract required inputs from the network.
+     * Reserve retained inputs and extract any remaining inputs from the network.
      * <p>
      * For most items: 1 item per slot per craft.
      * For DURABILITY items, damaged variants are selected before undamaged variants.
@@ -1042,10 +1074,12 @@ public class TileAutoCrafter extends AEBaseTile implements ITickable, IActionHos
      */
     @Nullable
     private DurabilityExtraction extractInputs(@Nullable IMEMonitor<IAEItemStack> itemStorage,
+                                               CrafterInputPool retainedInputs,
                                                CrafterEntry entry,
                                                CrafterRecipeInfo info,
                                                long crafts) {
         List<IAEItemStack> extracted = new ArrayList<>();
+        List<CrafterInputPool.Use> retained = new ArrayList<>();
         DurabilityExtraction durabilityExtraction = new DurabilityExtraction();
 
         for (CrafterRecipeInfo.IngredientInfo ingredient : info.getConsumedItems()) {
@@ -1053,18 +1087,27 @@ public class TileAutoCrafter extends AEBaseTile implements ITickable, IActionHos
             if (item == null) continue;
             if (ingredient.getType() == CrafterRecipeInfo.IngredientType.DURABILITY) continue;
 
+            long needed = crafts;
+            ItemStackKey key = getResourceKey(entry, ingredient);
+            for (IAEItemStack stack : retainedInputs.take(key, needed, retained)) {
+                needed -= stack.getStackSize();
+            }
+            if (needed <= 0L) continue;
+
             IAEItemStack request = item.copy();
-            request.setStackSize(crafts);
+            request.setStackSize(needed);
             IAEItemStack result = tryExtractFromNetwork(itemStorage, request, Actionable.MODULATE);
             long extractedCount = result != null ? result.getStackSize() : 0L;
 
             if (result == null || extractedCount != request.getStackSize()) {
+                // MODULATE did not agree with SIMULATE, so the entry cannot use this allocation.
+                // A storage source may be reporting an incorrect amount or may have changed dynamically.
                 if (result != null && extractedCount > 0L) extracted.add(result);
 
-                restoreExtractedInputs(itemStorage, extracted);
-                AE2PowerTools.LOGGER.warn("AutoCrafter at {} failed to extract {} {} after simulation" +
-                    " (got {}). This should NEVER happen, something is VERY broken!",
-                    pos, extractedCount, request.createItemStack().getDisplayName(), request.getStackSize());
+                logExtractionFailure(request, request.getStackSize(), extractedCount);
+                retainedInputs.release(retained);
+                restoreExtractedInputs(itemStorage, entry, extracted);
+                setInputExtractionError(entry, request);
                 return null;
             }
 
@@ -1077,6 +1120,14 @@ public class TileAutoCrafter extends AEBaseTile implements ITickable, IActionHos
             long requiredDurability = SaturatingMath.saturatingMultiply(crafts, ingredient.getDurabilityPerCraft());
             int leftover = getLeftoverDurability(entry, ingredient.getSlotIndex(), ingredient.getItem());
             long remainingDurability = Math.max(0L, requiredDurability - leftover);
+
+            ItemStackKey key = getResourceKey(entry, ingredient);
+            for (IAEItemStack stack : retainedInputs.take(key, remainingDurability, retained)) {
+                durabilityExtraction.add(ingredient.getSlotIndex(), stack);
+                long durability = SaturatingMath.saturatingMultiply(
+                    getRemainingDurability(stack.createItemStack()), stack.getStackSize());
+                remainingDurability = Math.max(0L, remainingDurability - durability);
+            }
 
             for (IAEItemStack variant : getDurabilityVariants(itemStorage, entry, ingredient)) {
                 if (remainingDurability <= 0L) break;
@@ -1094,10 +1145,10 @@ public class TileAutoCrafter extends AEBaseTile implements ITickable, IActionHos
                 if (result == null || extractedCount != requestedCount) {
                     if (result != null && extractedCount > 0L) extracted.add(result);
 
-                    AE2PowerTools.LOGGER.warn("AutoCrafter at {} failed to extract {} {} after simulation" +
-                        " (got {}). This should NEVER happen, something is VERY broken!",
-                        pos, extractedCount, request.createItemStack().getDisplayName(), requestedCount);
-                    restoreExtractedInputs(itemStorage, extracted);
+                    logExtractionFailure(request, requestedCount, extractedCount);
+                    retainedInputs.release(retained);
+                    restoreExtractedInputs(itemStorage, entry, extracted);
+                    setInputExtractionError(entry, request);
 
                     return null;
                 }
@@ -1109,26 +1160,52 @@ public class TileAutoCrafter extends AEBaseTile implements ITickable, IActionHos
             }
 
             if (remainingDurability > 0L) {
-                restoreExtractedInputs(itemStorage, extracted);
-                AE2PowerTools.LOGGER.warn("AutoCrafter at {} could not select enough durability from the network", pos);
+                AE2PowerTools.LOGGER.warn("AutoCrafter at {} could not extract enough durability for {}. " +
+                    "Make sure you are not exposing the storage twice", pos,
+                    ingredient.getItem().createItemStack().getDisplayName());
+                retainedInputs.release(retained);
+                restoreExtractedInputs(itemStorage, entry, extracted);
+                setInputExtractionError(entry, ingredient.getItem());
                 return null;
             }
         }
 
+        if (!retained.isEmpty()) {
+            retainedInputs.commit(retained);
+            markDirty();
+        }
+
         return durabilityExtraction;
+    }
+
+    private void logExtractionFailure(IAEItemStack request, long requested, long extracted) {
+        ItemStack item = request.createItemStack();
+        AE2PowerTools.LOGGER.warn("AutoCrafter at {} requested {} x {} ({}:{}, NBT: {}) " + 
+            "after simulation, but extracted {}. Make sure you are not exposing the storage twice",
+            pos, requested, item.getDisplayName(), item.getItem().getRegistryName(),
+            item.getMetadata(), item.getTagCompound(), extracted);
+    }
+
+    private void setInputExtractionError(CrafterEntry entry, IAEItemStack item) {
+        String name = item.createItemStack().getDisplayName();
+        entry.setError(CrafterEntry.CrafterErrorState.INPUTS_CHANGED, name);
     }
 
     /**
      * Returns inputs after an unexpected partial extraction.
      */
     private void restoreExtractedInputs(@Nullable IMEMonitor<IAEItemStack> itemStorage,
-                                        List<IAEItemStack> extracted) {
+                                        CrafterEntry entry, List<IAEItemStack> extracted) {
         for (IAEItemStack stack : extracted) {
-            IAEItemStack remaining = tryInsertIntoNetwork(itemStorage, stack, Actionable.MODULATE);
-            if (remaining.getStackSize() > 0L) {
-                AE2PowerTools.LOGGER.warn("AutoCrafter at {} could not restore {} {} after partial extraction" +
-                    " ({} remaining). Wtf is going on?",
-                    pos, stack.getStackSize(), stack.createItemStack().getDisplayName(), remaining.getStackSize());
+            IAEItemStack remaining = tryInsertIntoNetwork(itemStorage, stack.copy(), Actionable.MODULATE);
+            if (remaining != null && remaining.getStackSize() > 0L) {
+                entry.addPendingInput(remaining);
+                markDirty();
+
+                AE2PowerTools.LOGGER.warn("AutoCrafter at {} could not return {} of {} x {} to the network, " +
+                    "your storage may be extract-only or misbehaving. The remaining inputs are retained " +
+                    "for future crafting and will be dropped if the crafter gets broken",
+                    pos, remaining.getStackSize(), stack.getStackSize(), stack.createItemStack().getDisplayName());
             }
         }
     }
@@ -1174,7 +1251,7 @@ public class TileAutoCrafter extends AEBaseTile implements ITickable, IActionHos
         for (CrafterRecipeInfo.IngredientInfo ingredient : info.getIngredients()) {
             switch (ingredient.getType()) {
                 case CONSUMED:
-                    // Already extracted from network, nothing more to do
+                    // Already taken from retained inputs or the network, nothing more to do
                     break;
 
                 case REUSABLE:
