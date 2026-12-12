@@ -7,10 +7,11 @@ The format is based on Keep a Changelog and this project adheres to Semantic Ver
 - Keep a Changelog: https://keepachangelog.com/en/1.1.0/
 - Semantic Versioning: https://semver.org/spec/v2.0.0.html
 
-## [1.6.10] - 2026-??-??
+## [1.6.10] - 2026-12-13
 ### Fixed
 - Fix Memory Card not being able to restore Emitter/Display/Alarm settings.
 - Fix Storage Level Emitter not resetting redstone state on world load, if it switched from on to off during shutdown.
+- Fix AutoCrafter's ghost item workaround crashing sometimes and make it more robust against some edge cases in network configuration.
 
 
 ## [1.6.9] - 2026-10-18
